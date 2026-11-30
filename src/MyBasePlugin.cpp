@@ -1,446 +1,452 @@
-// 1. WinAPI — всегда первым
+#define NOMINMAX
 #include <windows.h>
-#include <unknwn.h>
 #include <roapi.h>
+#include <shcore.h>
+#include <shlwapi.h>
 #include <systemmediatransportcontrolsinterop.h>
-#include <shlobj.h>
 
-// 2. Стандартная библиотека
-#include <fstream>
-#include <string>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <memory>
 #include <mutex>
-#include <atomic>
-#include <thread>
-#include <chrono>
-#include <vector>
+#include <string>
 
-// 3. C++/WinRT — ПОСЛЕ windows.h, но ДО AIMP
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Media.h>
-#include <winrt/Windows.Media.Playback.h>
-#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.h>
+#include <winrt/Windows.Storage.Streams.h>
 
-// 4. AIMP SDK — строго через "..."
-#include "apiPlugin.h"
+#include "apiFileManager.h"
 #include "apiCore.h"
 #include "apiMessages.h"
 #include "apiPlayer.h"
-#include "apiFileManager.h"
-#include "apiObjects.h"
-#include "apiAlbumArt.h"
+#include "apiPlugin.h"
 
-static const GUID IID_IAIMPPlugin_Manual =
-        { 0x41494D50, 0x506C, 0x7567, { 0x69, 0x6E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } };
+namespace {
+using namespace winrt::Windows::Media;
+using winrt::Windows::Foundation::TimeSpan;
+using namespace winrt::Windows::Storage::Streams;
+using Button = SystemMediaTransportControlsButton;
 
-// ---------------------------------------------------------------------------
-// Глобалы
-// ---------------------------------------------------------------------------
-winrt::Windows::Media::SystemMediaTransportControls g_smtc = nullptr;
-HWND g_smtcHwnd = nullptr;
-std::ofstream g_logFile;
-std::mutex g_logMutex;
+constexpr wchar_t WindowClass[] = L"AimpSmtcPlugin.Dispatch";
+constexpr UINT ButtonMessage = WM_APP + 1;
+constexpr UINT SeekMessage = WM_APP + 2;
+constexpr UINT PlayerEventMessage = WM_APP + 3;
+constexpr UINT_PTR RetryTimer = 1;
+constexpr double TicksPerSecond = 10'000'000.0;
+constexpr DWORD MaxCoverBytes = 32 * 1024 * 1024;
 
-static DWORD g_msgInitSmtc = 0;
-static std::atomic<int> g_smtcInitResult{ 0 };
-IAIMPServicePlayer* g_player = nullptr;
+const GUID PluginIID =
+    {0x41494D50, 0x506C, 0x7567, {0x69, 0x6E, 0, 0, 0, 0, 0, 0}};
 
-// Event-токены для отписки
-winrt::event_token g_buttonPressedToken{};
-winrt::event_token g_seekRequestedToken{};
-
-// ---------------------------------------------------------------------------
-// Логирование (только если рядом с DLL лежит debug.txt)
-// ---------------------------------------------------------------------------
-void Log(const std::wstring& message) {
-    static bool debugEnabled = []() {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(NULL, path, MAX_PATH);
-        std::wstring dir(path);
-        dir = dir.substr(0, dir.find_last_of(L"\\/"));
-        std::wstring flagPath = dir + L"\\debug.txt";
-
-        DWORD attrs = GetFileAttributesW(flagPath.c_str());
-        return (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
-    }();
-
-    if (!debugEnabled) return;
-
-    std::lock_guard<std::mutex> lock(g_logMutex);
-    if (!g_logFile.is_open()) {
-        PWSTR path = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &path))) {
-            std::wstring logPath = std::wstring(path) + L"\\AimpSmtc_Log.txt";
-            CoTaskMemFree(path);
-            g_logFile.open(logPath, std::ios::out | std::ios::app);
-        }
+std::wstring Tag(IAIMPFileInfo* info, int property) {
+    winrt::com_ptr<IAIMPString> value;
+    if (FAILED(info->GetValueAsObject(property, IID_IAIMPString, value.put_void())) ||
+        !value || !value->GetData() || value->GetLength() <= 0) {
+        return {};
     }
-    if (g_logFile.is_open()) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, message.c_str(), (int)message.length(), NULL, 0, NULL, NULL);
-        std::string s(n, 0);
-        WideCharToMultiByte(CP_UTF8, 0, message.c_str(), (int)message.length(), &s[0], n, NULL, NULL);
-        g_logFile << s << std::endl;
-        g_logFile.flush();
-    }
-}
-void LogHr(const wchar_t* where, HRESULT hr) {
-    wchar_t buf[256]; swprintf_s(buf, L"%s: HRESULT=0x%08X", where, (unsigned)hr); Log(buf);
-}
-void LogHresultException(const wchar_t* where, const winrt::hresult_error& ex) {
-    wchar_t buf[512];
-    swprintf_s(buf, L"%s: winrt::hresult_error 0x%08X (%s)",
-            where, (unsigned)ex.code(), ex.message().c_str());
-    Log(buf);
+    return {value->GetData(), static_cast<size_t>(value->GetLength())};
 }
 
-// ---------------------------------------------------------------------------
-// Поиск главного окна AIMP
-// ---------------------------------------------------------------------------
-struct WindowSearchData { DWORD targetPid; HWND mainWindow; };
-BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
-    auto* data = reinterpret_cast<WindowSearchData*>(lParam);
-    DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == data->targetPid && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
-        char title[256]; GetWindowTextA(hwnd, title, sizeof(title));
-        if (strlen(title) > 0) { data->mainWindow = hwnd; return FALSE; }
+uint32_t TagNumber(const std::wstring& value) {
+    const auto first = value.find_first_not_of(L" \t");
+    if (first == std::wstring::npos || value[first] < L'0' || value[first] > L'9') return 0;
+    uint64_t number = 0;
+    for (size_t i = first; i < value.size() && value[i] >= L'0' && value[i] <= L'9'; ++i) {
+        number = number * 10 + (value[i] - L'0');
+        if (number > (std::numeric_limits<uint32_t>::max)()) return 0;
     }
-    return TRUE;
-}
-HWND FindAimpMainWindow() {
-    WindowSearchData d{ GetCurrentProcessId(), nullptr };
-    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(&d));
-    return d.mainWindow;
+    return static_cast<uint32_t>(number);
 }
 
-// ---------------------------------------------------------------------------
-// Утилиты
-// ---------------------------------------------------------------------------
-std::wstring AimpStringToWString(IAIMPString* s) {
-    if (!s) return L"";
-    return std::wstring(s->GetData(), s->GetLength());
+RandomAccessStreamReference CoverFromBytes(const void* data, INT64 size) {
+    if (!data || size <= 0 || size > MaxCoverBytes) return nullptr;
+    winrt::com_ptr<IStream> stream;
+    stream.attach(SHCreateMemStream(static_cast<const BYTE*>(data), static_cast<UINT>(size)));
+    if (!stream) return nullptr;
+
+    IRandomAccessStream randomStream{nullptr};
+    winrt::check_hresult(CreateRandomAccessStreamOverStream(
+        stream.get(), BSOS_DEFAULT, winrt::guid_of<IRandomAccessStream>(), winrt::put_abi(randomStream)));
+    return RandomAccessStreamReference::CreateFromStream(randomStream);
 }
 
-void UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus status) {
-    if (!g_smtc) return;
-    try { g_smtc.PlaybackStatus(status); }
-    catch (...) {}
+RandomAccessStreamReference EmptyCover() {
+    // Publish a transparent pixel so the shell replaces its cached thumbnail.
+    static constexpr BYTE png[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00,
+        0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05,
+        0x00, 0x01, 0xE9, 0xFA, 0xDC, 0xD8, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+        0x82
+    };
+    return CoverFromBytes(png, sizeof(png));
 }
 
-// ---------------------------------------------------------------------------
-// Конвертация обложки: IAIMPImageContainer -> RandomAccessStreamReference
-// ---------------------------------------------------------------------------
-winrt::Windows::Storage::Streams::RandomAccessStreamReference
-ContainerToStreamRef(IAIMPImageContainer* container) {
-    if (!container) return nullptr;
-    try {
-        DWORD size = container->GetDataSize();
-        BYTE* data = container->GetData();
-        if (!data || size == 0) return nullptr;
+struct CoverResult {
+    winrt::com_ptr<IAIMPImage> image;
+    winrt::com_ptr<IAIMPImageContainer> container;
+};
 
-        winrt::Windows::Storage::Streams::InMemoryRandomAccessStream ras;
-        winrt::Windows::Storage::Streams::DataWriter writer(ras);
-        writer.WriteBytes(winrt::array_view<const uint8_t>(data, data + size));
-        writer.StoreAsync().get();
-        writer.FlushAsync().get();
-        ras.Seek(0);
+struct CommandTarget {
+    std::mutex mutex;
+    HWND window = nullptr;
 
-        return winrt::Windows::Storage::Streams::RandomAccessStreamReference::CreateFromStream(ras);
-    }
-    catch (...) { return nullptr; }
-}
-
-// ---------------------------------------------------------------------------
-// Обновление метаданных (включая обложку)
-// ---------------------------------------------------------------------------
-void UpdateMetadataFromPlayer() {
-    if (!g_smtc || !g_player) return;
-
-    IAIMPFileInfo* info = nullptr;
-    HRESULT hr = g_player->GetInfo(&info);
-    if (FAILED(hr) || !info) return;
-
-    std::wstring title, artist, album;
-    IAIMPString* s = nullptr;
-
-    if (SUCCEEDED(info->GetValueAsObject(AIMP_FILEINFO_PROPID_TITLE, IID_IAIMPString, (void**)&s)) && s) {
-        title = AimpStringToWString(s); s->Release();
-    }
-    if (SUCCEEDED(info->GetValueAsObject(AIMP_FILEINFO_PROPID_ARTIST, IID_IAIMPString, (void**)&s)) && s) {
-        artist = AimpStringToWString(s); s->Release();
-    }
-    if (SUCCEEDED(info->GetValueAsObject(AIMP_FILEINFO_PROPID_ALBUM, IID_IAIMPString, (void**)&s)) && s) {
-        album = AimpStringToWString(s); s->Release();
-    }
-
-    // Обложка — пробуем взять из файла
-    winrt::Windows::Storage::Streams::RandomAccessStreamReference thumb{ nullptr };
-    IAIMPImageContainer* container = nullptr;
-    if (SUCCEEDED(info->GetValueAsObject(AIMP_FILEINFO_PROPID_ALBUMART,
-                                        IID_IAIMPImageContainer, (void**)&container)) && container) {
-        thumb = ContainerToStreamRef(container);
-        container->Release();
-    }
-    info->Release();
-
-    if (title.empty() && artist.empty() && album.empty() && !thumb) return;
-
-    try {
-        auto updater = g_smtc.DisplayUpdater();
-        updater.Type(winrt::Windows::Media::MediaPlaybackType::Music);
-        auto mp = updater.MusicProperties();
-        mp.Title(winrt::hstring(title));
-        mp.Artist(winrt::hstring(artist));
-        mp.AlbumTitle(winrt::hstring(album));
-
-        if (thumb) updater.Thumbnail(thumb);
-
-        updater.Update();
-    }
-    catch (...) {}
-}
-
-// ---------------------------------------------------------------------------
-// Таймлайн
-// ---------------------------------------------------------------------------
-void UpdateTimelineFromPlayer() {
-    if (!g_smtc || !g_player) return;
-    try {
-        DOUBLE pos = 0.0, dur = 0.0;
-        g_player->GetPosition(&pos);
-        g_player->GetDuration(&dur);
-        const INT64 ticksPerSec = 10'000'000LL;
-        auto timeline = winrt::Windows::Media::SystemMediaTransportControlsTimelineProperties();
-        timeline.StartTime(winrt::Windows::Foundation::TimeSpan{ 0 });
-        timeline.MinSeekTime(winrt::Windows::Foundation::TimeSpan{ 0 });
-        timeline.Position(winrt::Windows::Foundation::TimeSpan{ (INT64)(pos * ticksPerSec) });
-        timeline.MaxSeekTime(winrt::Windows::Foundation::TimeSpan{ (INT64)(dur * ticksPerSec) });
-        timeline.EndTime(winrt::Windows::Foundation::TimeSpan{ (INT64)(dur * ticksPerSec) });
-        g_smtc.UpdateTimelineProperties(timeline);
-    }
-    catch (...) {}
-}
-
-// ---------------------------------------------------------------------------
-// Синхронизация состояния при старте
-// ---------------------------------------------------------------------------
-void SyncCurrentTrackWithSMTC() {
-    if (!g_smtc || !g_player) return;
-
-    INT32 state = g_player->GetState();
-    if (state == AIMP_PLAYER_STATE_PLAYING) UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus::Playing);
-    else if (state == AIMP_PLAYER_STATE_PAUSED) UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus::Paused);
-    else UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus::Stopped);
-
-    UpdateMetadataFromPlayer();
-    UpdateTimelineFromPlayer();
-}
-
-// ---------------------------------------------------------------------------
-// ЯДРО: Инициализация SMTC
-// ---------------------------------------------------------------------------
-bool TryInitializeSMTC() {
-    HWND aimpWindow = FindAimpMainWindow();
-    if (!aimpWindow) return false;
-
-    if (g_smtc && g_smtcHwnd != aimpWindow) {
-        g_smtc = nullptr;
-        g_smtcHwnd = nullptr;
-    }
-    if (g_smtc && g_smtcHwnd == aimpWindow) return true;
-
-    try {
-        auto factory = winrt::get_activation_factory<winrt::Windows::Media::SystemMediaTransportControls, IActivationFactory>();
-        auto interop = factory.as<ISystemMediaTransportControlsInterop>();
-        winrt::com_ptr<winrt::Windows::Media::ISystemMediaTransportControls> smtcRaw;
-
-        HRESULT hr = interop->GetForWindow(
-                aimpWindow,
-                winrt::guid_of<winrt::Windows::Media::ISystemMediaTransportControls>(),
-                smtcRaw.put_void());
-
-        if (FAILED(hr)) return false;
-
-        g_smtc = smtcRaw.as<winrt::Windows::Media::SystemMediaTransportControls>();
-        g_smtcHwnd = aimpWindow;
-
-        g_smtc.IsEnabled(true);
-        g_smtc.IsPlayEnabled(true);
-        g_smtc.IsPauseEnabled(true);
-        g_smtc.IsNextEnabled(true);
-        g_smtc.IsPreviousEnabled(true);
-        g_smtc.IsStopEnabled(true);
-
-        // --- Кнопки Windows -> AIMP ---
-        g_buttonPressedToken = g_smtc.ButtonPressed(
-                [](auto const&, auto const& args) {
-                    if (!g_player) return;
-                    using Btn = winrt::Windows::Media::SystemMediaTransportControlsButton;
-                    switch (args.Button()) {
-                        case Btn::Play:     g_player->Resume();   break;
-                        case Btn::Pause:    g_player->Pause();    break;
-                        case Btn::Next:     g_player->GoToNext(); break;
-                        case Btn::Previous: g_player->GoToPrev(); break;
-                        case Btn::Stop:     g_player->Stop();     break;
-                        default: break;
-                    }
-                });
-
-        // --- Перемотка ползунком из Windows -> AIMP ---
-        g_seekRequestedToken = g_smtc.PlaybackPositionChangeRequested(
-                [](auto const&, auto const& args) {
-                    if (!g_player) return;
-                    g_player->SetPosition((DOUBLE)args.RequestedPlaybackPosition().count() / 10'000'000.0);
-                });
-
-        SyncCurrentTrackWithSMTC();
-        return true;
-    }
-    catch (...) { return false; }
-}
-
-// ---------------------------------------------------------------------------
-// Фоновый поток для перехвата окна
-// ---------------------------------------------------------------------------
-void StartInitThread() {
-    std::thread([]() {
-        for (int i = 0; i < 50; ++i) {
-            if (TryInitializeSMTC()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-    }).detach();
-}
-
-// ---------------------------------------------------------------------------
-// Хук
-// ---------------------------------------------------------------------------
-class MyMessageHook : public IAIMPMessageHook {
-    ULONG refCount = 1;
-public:
-    HRESULT WINAPI QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IAIMPMessageHook) {
-            *ppv = static_cast<IAIMPMessageHook*>(this); AddRef(); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return InterlockedIncrement(&refCount); }
-    ULONG WINAPI Release() override {
-        ULONG r = InterlockedDecrement(&refCount);
-        if (r == 0) delete this;
-        return r;
-    }
-
-    void WINAPI CoreMessage(DWORD Message, INT32 Param1, void* Param2, HRESULT* Result) override {
-        if (g_msgInitSmtc && Message == g_msgInitSmtc) {
-            bool ok = TryInitializeSMTC();
-            if (Result) *Result = ok ? S_OK : E_FAIL;
-            return;
-        }
-
-        if (Message == AIMP_MSG_EVENT_STREAM_START ||
-            Message == AIMP_MSG_EVENT_STREAM_START_SUBTRACK ||
-            Message == AIMP_MSG_EVENT_PLAYING_FILE_INFO) {
-            UpdateMetadataFromPlayer();
-            UpdateTimelineFromPlayer();
-        }
-        else if (Message == AIMP_MSG_EVENT_PLAYER_STATE) {
-            if (Param1 == AIMP_PLAYER_STATE_PLAYING) UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus::Playing);
-            else if (Param1 == AIMP_PLAYER_STATE_PAUSED) UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus::Paused);
-            else UpdatePlaybackStatus(winrt::Windows::Media::MediaPlaybackStatus::Stopped);
-            UpdateTimelineFromPlayer();
-        }
-        else if (Message == AIMP_MSG_EVENT_PLAYER_UPDATE_POSITION ||
-                Message == AIMP_MSG_EVENT_PLAYER_UPDATE_POSITION_HR) {
-            UpdateTimelineFromPlayer();
-        }
+    void Post(UINT message, WPARAM first, LPARAM second = 0) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (window) PostMessageW(window, message, first, second);
     }
 };
 
-// ---------------------------------------------------------------------------
-// Плагин
-// ---------------------------------------------------------------------------
-class MyPlugin : public IAIMPPlugin {
-    ULONG refCount = 1;
-    IAIMPServiceMessageDispatcher* dispatcher = nullptr;
-    IAIMPCore* core = nullptr;
-    MyMessageHook* hook = nullptr;
-public:
-    HRESULT WINAPI QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || IsEqualGUID(riid, IID_IAIMPPlugin_Manual)) {
-            *ppv = static_cast<IAIMPPlugin*>(this); AddRef(); return S_OK;
+class Plugin final : public IAIMPPlugin, public IAIMPMessageHook {
+    ULONG refs = 1;
+    winrt::com_ptr<IAIMPCore> core;
+    winrt::com_ptr<IAIMPServicePlayer> player;
+    winrt::com_ptr<IAIMPServiceMessageDispatcher> dispatcher;
+    SystemMediaTransportControls smtc{nullptr};
+    winrt::event_token buttonToken{}, seekToken{};
+    bool buttonRegistered = false, seekRegistered = false;
+    bool apartmentOwned = false, hooked = false, classRegistered = false;
+    HINSTANCE module = nullptr;
+    HWND window = nullptr, mediaWindow = nullptr;
+    std::shared_ptr<CommandTarget> commands;
+    bool updatingMetadata = false;
+
+    RandomAccessStreamReference ReadCover(IAIMPFileInfo* info) {
+        CoverResult cover;
+        info->GetValueAsObject(AIMP_FILEINFO_PROPID_ALBUMART, IID_IAIMPImageContainer,
+                               cover.container.put_void());
+        if (!cover.container) {
+            info->GetValueAsObject(AIMP_FILEINFO_PROPID_ALBUMART, IID_IAIMPImage,
+                                   cover.image.put_void());
         }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (cover.container) {
+            auto thumbnail = CoverFromBytes(cover.container->GetData(), cover.container->GetDataSize());
+            if (thumbnail) return thumbnail;
+        }
+        if (cover.image) {
+            winrt::com_ptr<IAIMPMemoryStream> stream;
+            if (SUCCEEDED(core->CreateObject(IID_IAIMPMemoryStream, stream.put_void())) && stream &&
+                SUCCEEDED(cover.image->SaveToStream(stream.get(), AIMP_IMAGE_FORMAT_PNG))) {
+                return CoverFromBytes(stream->GetData(), stream->GetSize());
+            }
+        }
+        return nullptr;
     }
-    ULONG WINAPI AddRef() override { return InterlockedIncrement(&refCount); }
+
+    void UpdateMetadata() {
+        if (updatingMetadata) return;
+        updatingMetadata = true;
+        try {
+            auto updater = smtc.DisplayUpdater();
+            winrt::com_ptr<IAIMPFileInfo> info;
+            RandomAccessStreamReference thumbnail{nullptr};
+            if (SUCCEEDED(player->GetInfo(info.put())) && info) {
+                try { thumbnail = ReadCover(info.get()); }
+                catch (const winrt::hresult_error& error) { OutputDebugStringW(error.message().c_str()); }
+            }
+
+            updater.ClearAll();
+            if (info) {
+                auto title = Tag(info.get(), AIMP_FILEINFO_PROPID_TITLE);
+                if (title.empty()) {
+                    title = Tag(info.get(), AIMP_FILEINFO_PROPID_FILENAME);
+                    if (title.find(L"://") == std::wstring::npos) {
+                        const auto slash = title.find_last_of(L"\\/");
+                        if (slash != std::wstring::npos) title.erase(0, slash + 1);
+                    }
+                }
+
+                updater.Type(MediaPlaybackType::Music);
+                auto music = updater.MusicProperties();
+                music.Title(title);
+                music.Artist(Tag(info.get(), AIMP_FILEINFO_PROPID_ARTIST));
+                music.AlbumArtist(Tag(info.get(), AIMP_FILEINFO_PROPID_ALBUMARTIST));
+                if (auto extended = music.try_as<IMusicDisplayProperties2>()) {
+                    extended.AlbumTitle(Tag(info.get(), AIMP_FILEINFO_PROPID_ALBUM));
+                    const auto genre = Tag(info.get(), AIMP_FILEINFO_PROPID_GENRE);
+                    if (!genre.empty()) extended.Genres().Append(genre);
+                    extended.TrackNumber(TagNumber(Tag(info.get(), AIMP_FILEINFO_PROPID_TRACKNUMBER)));
+                }
+                if (auto extended = music.try_as<IMusicDisplayProperties3>()) {
+                    extended.AlbumTrackCount(TagNumber(Tag(info.get(), AIMP_FILEINFO_PROPID_TRACKTOTAL)));
+                }
+                updater.Thumbnail(thumbnail ? thumbnail : EmptyCover());
+            }
+            updater.Update();
+        } catch (...) {
+            updatingMetadata = false;
+            throw;
+        }
+        updatingMetadata = false;
+    }
+
+    double Duration() const {
+        double seconds = 0;
+        if (FAILED(player->GetDuration(&seconds)) || !std::isfinite(seconds) ||
+            seconds <= 0 || seconds >= static_cast<double>((std::numeric_limits<int64_t>::max)()) / TicksPerSecond) {
+            return 0;
+        }
+        return seconds;
+    }
+
+    void UpdateTimeline() {
+        const double duration = Duration();
+        double position = 0;
+        if (FAILED(player->GetPosition(&position)) || !std::isfinite(position)) position = 0;
+
+        SystemMediaTransportControlsTimelineProperties timeline;
+        const TimeSpan end{static_cast<int64_t>(duration * TicksPerSecond)};
+        timeline.StartTime(TimeSpan{0});
+        timeline.MinSeekTime(TimeSpan{0});
+        timeline.Position(TimeSpan{static_cast<int64_t>(std::clamp(position, 0.0, duration) * TicksPerSecond)});
+        timeline.MaxSeekTime(end);
+        timeline.EndTime(end);
+        smtc.UpdateTimelineProperties(timeline);
+    }
+
+    void UpdateStatus() {
+        switch (player->GetState()) {
+            case AIMP_PLAYER_STATE_PLAYING: smtc.PlaybackStatus(MediaPlaybackStatus::Playing); break;
+            case AIMP_PLAYER_STATE_PAUSED: smtc.PlaybackStatus(MediaPlaybackStatus::Paused); break;
+            default: smtc.PlaybackStatus(MediaPlaybackStatus::Stopped); break;
+        }
+    }
+
+    void Disconnect() noexcept {
+        if (!smtc) return;
+        if (buttonRegistered) smtc.ButtonPressed(buttonToken);
+        if (seekRegistered) smtc.PlaybackPositionChangeRequested(seekToken);
+        try { smtc.IsEnabled(false); } catch (...) {}
+        smtc = nullptr;
+        mediaWindow = nullptr;
+        buttonRegistered = seekRegistered = false;
+    }
+
+    void Connect() noexcept {
+        HWND mainWindow = nullptr;
+        if (FAILED(dispatcher->Send(AIMP_MSG_PROPERTY_HWND, AIMP_MPH_MAINFORM, &mainWindow)) ||
+            !mainWindow || !IsWindow(mainWindow)) {
+            Disconnect();
+            return;
+        }
+        if (smtc && mainWindow == mediaWindow) return;
+        Disconnect();
+
+        try {
+            auto interop = winrt::get_activation_factory<SystemMediaTransportControls,
+                                                        ISystemMediaTransportControlsInterop>();
+            winrt::check_hresult(interop->GetForWindow(mainWindow,
+                winrt::guid_of<SystemMediaTransportControls>(), winrt::put_abi(smtc)));
+            smtc.IsPlayEnabled(true);
+            smtc.IsPauseEnabled(true);
+            smtc.IsNextEnabled(true);
+            smtc.IsPreviousEnabled(true);
+            smtc.IsStopEnabled(true);
+
+            buttonToken = smtc.ButtonPressed([target = commands](auto const&, auto const& args) {
+                target->Post(ButtonMessage, static_cast<WPARAM>(args.Button()));
+            });
+            buttonRegistered = true;
+            seekToken = smtc.PlaybackPositionChangeRequested([target = commands](auto const&, auto const& args) {
+                const auto ticks = static_cast<uint64_t>(args.RequestedPlaybackPosition().count());
+                target->Post(SeekMessage, static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32));
+            });
+            seekRegistered = true;
+
+            mediaWindow = mainWindow;
+            UpdateStatus();
+            UpdateMetadata();
+            UpdateTimeline();
+            smtc.IsEnabled(true);
+        } catch (...) {
+            Disconnect();
+        }
+    }
+
+    void HandleButton(Button button) {
+        switch (button) {
+            case Button::Play: dispatcher->Send(AIMP_MSG_CMD_PLAY, 0, nullptr); break;
+            case Button::Pause: player->Pause(); break;
+            case Button::Next: player->GoToNext(); break;
+            case Button::Previous: player->GoToPrev(); break;
+            case Button::Stop: player->Stop(); break;
+            default: break;
+        }
+    }
+
+    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM first, LPARAM second) {
+        if (message == WM_NCCREATE) {
+            auto create = reinterpret_cast<CREATESTRUCTW*>(second);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        auto self = reinterpret_cast<Plugin*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self) {
+            if (message == WM_TIMER && first == RetryTimer) {
+                self->Connect();
+                return 0;
+            }
+            if (message == ButtonMessage) {
+                if (self->smtc) self->HandleButton(static_cast<Button>(first));
+                return 0;
+            }
+            if (message == PlayerEventMessage) {
+                self->HandlePlayerEvent(static_cast<DWORD>(first));
+                return 0;
+            }
+            if (message == SeekMessage) {
+                if (self->smtc) {
+                    const uint64_t ticks = (static_cast<uint64_t>(static_cast<DWORD>(second)) << 32) |
+                                           static_cast<DWORD>(first);
+                    const double duration = self->Duration();
+                    if (duration > 0 && ticks <= (std::numeric_limits<int64_t>::max)()) {
+                        self->player->SetPosition(std::min(ticks / TicksPerSecond, duration));
+                    }
+                }
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, message, first, second);
+    }
+
+public:
+    HRESULT WINAPI QueryInterface(REFIID iid, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid == IID_IUnknown || iid == PluginIID) *result = static_cast<IAIMPPlugin*>(this);
+        else if (iid == IID_IAIMPMessageHook) *result = static_cast<IAIMPMessageHook*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG WINAPI AddRef() override { return InterlockedIncrement(&refs); }
+
     ULONG WINAPI Release() override {
-        ULONG r = InterlockedDecrement(&refCount);
-        if (r == 0) delete this;
-        return r;
+        const ULONG remaining = InterlockedDecrement(&refs);
+        if (!remaining) delete this;
+        return remaining;
     }
-    PChar WINAPI InfoGet(int Index) override {
-        switch (Index) {
-            case AIMP_PLUGIN_INFO_NAME:   return const_cast<PChar>(L"AIMP SMTC Plugin");
+
+    PChar WINAPI InfoGet(int index) override {
+        switch (index) {
+            case AIMP_PLUGIN_INFO_NAME: return const_cast<PChar>(L"AIMP SMTC Plugin");
             case AIMP_PLUGIN_INFO_AUTHOR: return const_cast<PChar>(L"Burcevi");
             default: return nullptr;
         }
     }
+
     DWORD WINAPI InfoGetCategories() override { return AIMP_PLUGIN_CATEGORY_ADDONS; }
 
-    HRESULT WINAPI Initialize(IAIMPCore* Core) override {
-        if (!Core) return E_INVALIDARG;
+    HRESULT WINAPI Initialize(IAIMPCore* host) override {
+        if (!host) return E_INVALIDARG;
+        try {
+            const HRESULT apartment = RoInitialize(RO_INIT_SINGLETHREADED);
+            if (apartment != RPC_E_CHANGED_MODE) winrt::check_hresult(apartment);
+            apartmentOwned = SUCCEEDED(apartment);
 
-        try { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
-        catch (...) {}
+            core.copy_from(host);
+            winrt::check_hresult(core->QueryInterface(IID_IAIMPServicePlayer, player.put_void()));
+            winrt::check_hresult(core->QueryInterface(IID_IAIMPServiceMessageDispatcher, dispatcher.put_void()));
 
-        core = Core; core->AddRef();
+            winrt::check_bool(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, WindowClass, &module));
+            WNDCLASSW cls{};
+            cls.lpfnWndProc = WindowProc;
+            cls.hInstance = module;
+            cls.lpszClassName = WindowClass;
+            winrt::check_bool(RegisterClassW(&cls) != 0);
+            classRegistered = true;
 
-        g_smtc = nullptr;
-        g_smtcHwnd = nullptr;
-        g_msgInitSmtc = 0;
-
-        HRESULT hr = core->QueryInterface(IID_IAIMPServiceMessageDispatcher, (void**)&dispatcher);
-        if (FAILED(hr)) return E_FAIL;
-
-        g_msgInitSmtc = dispatcher->Register(const_cast<PChar>(L"AimpSmtc_InitMessage"));
-
-        hook = new MyMessageHook();
-        dispatcher->Hook(hook);
-
-        hr = core->QueryInterface(IID_IAIMPServicePlayer, (void**)&g_player);
-
-        if (!TryInitializeSMTC()) {
-            StartInitThread();
+            commands = std::make_shared<CommandTarget>();
+            window = CreateWindowExW(0, WindowClass, L"", 0, 0, 0, 0, 0,
+                                     HWND_MESSAGE, nullptr, module, this);
+            winrt::check_bool(window != nullptr);
+            commands->window = window;
+            winrt::check_bool(SetTimer(window, RetryTimer, 1000, nullptr) != 0);
+            winrt::check_hresult(dispatcher->Hook(this));
+            hooked = true;
+            Connect();
+            return S_OK;
+        } catch (...) {
+            const HRESULT error = winrt::to_hresult();
+            Finalize();
+            return error;
         }
-
-        return S_OK;
     }
 
     HRESULT WINAPI Finalize() override {
-        try {
-            if (g_smtc) {
-                g_smtc.ButtonPressed(g_buttonPressedToken);
-                g_smtc.PlaybackPositionChangeRequested(g_seekRequestedToken);
-            }
-        } catch (...) {}
-
-        g_smtc = nullptr;
-        g_smtcHwnd = nullptr;
-
-        if (g_player) { g_player->Release(); g_player = nullptr; }
-        if (dispatcher && hook) dispatcher->Unhook(hook);
-        if (hook) { hook->Release(); hook = nullptr; }
-        if (dispatcher) { dispatcher->Release(); dispatcher = nullptr; }
-        if (core) { core->Release(); core = nullptr; }
-
+        if (hooked) dispatcher->Unhook(this);
+        hooked = false;
+        if (commands) {
+            std::lock_guard<std::mutex> lock(commands->mutex);
+            commands->window = nullptr;
+        }
+        Disconnect();
+        if (window) {
+            KillTimer(window, RetryTimer);
+            DestroyWindow(window);
+            window = nullptr;
+        }
+        if (classRegistered) UnregisterClassW(WindowClass, module);
+        classRegistered = false;
+        commands.reset();
+        dispatcher = nullptr;
+        player = nullptr;
+        core = nullptr;
+        if (apartmentOwned) RoUninitialize();
+        apartmentOwned = false;
         return S_OK;
     }
 
-    void WINAPI SystemNotification(int NotifyID, IUnknown* Data) override {}
-};
+    void WINAPI CoreMessage(DWORD message, INT32, void*, HRESULT*) override {
+        switch (message) {
+            case AIMP_MSG_EVENT_STREAM_START:
+            case AIMP_MSG_EVENT_STREAM_START_SUBTRACK:
+            case AIMP_MSG_EVENT_PLAYING_FILE_INFO:
+            case AIMP_MSG_EVENT_PLAYER_STATE:
+            case AIMP_MSG_EVENT_PLAYER_UPDATE_POSITION:
+                commands->Post(PlayerEventMessage, message);
+                break;
+            default: break;
+        }
+    }
 
-extern "C" HRESULT WINAPI AIMPPluginGetHeader(IAIMPPlugin** Plugin) {
-    if (!Plugin) return E_POINTER;
-    *Plugin = new MyPlugin();
-    return S_OK;
+private:
+    void HandlePlayerEvent(DWORD message) {
+        if (!smtc) return;
+        try {
+            switch (message) {
+                case AIMP_MSG_EVENT_STREAM_START:
+                case AIMP_MSG_EVENT_STREAM_START_SUBTRACK:
+                case AIMP_MSG_EVENT_PLAYING_FILE_INFO:
+                    UpdateMetadata();
+                    UpdateTimeline();
+                    break;
+                case AIMP_MSG_EVENT_PLAYER_STATE:
+                    UpdateStatus();
+                    UpdateTimeline();
+                    break;
+                case AIMP_MSG_EVENT_PLAYER_UPDATE_POSITION:
+                    UpdateTimeline();
+                    break;
+                default: break;
+            }
+        } catch (const winrt::hresult_error& error) {
+            OutputDebugStringW(error.message().c_str());
+        } catch (...) {}
+    }
+
+    void WINAPI SystemNotification(int NotifyID, IUnknown* Data) override {}
+    void WINAPI SystemNotification(int, IUnknown*) override {}
+};
+}
+
+extern "C" HRESULT WINAPI AIMPPluginGetHeader(IAIMPPlugin** plugin) {
+    if (!plugin) return E_POINTER;
+    *plugin = new (std::nothrow) Plugin();
+    return *plugin ? S_OK : E_OUTOFMEMORY;
 }

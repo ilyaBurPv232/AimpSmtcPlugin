@@ -21,15 +21,17 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         windowsapp.lib
         runtimeobject.lib
         shell32.lib
+        shcore.lib
+        shlwapi.lib
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE UNICODE _UNICODE)
 
 if(MSVC)
-    set_target_properties(${PROJECT_NAME} PROPERTIES
-            LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/MyBasePlugin.def"
-            COMPILE_FLAGS "/utf-8"
-    )
+set_target_properties(${PROJECT_NAME} PROPERTIES
+        LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/MyBasePlugin.def"
+        COMPILE_FLAGS "/utf-8"
+)
 endif()
 
 set_target_properties(${PROJECT_NAME} PROPERTIES
